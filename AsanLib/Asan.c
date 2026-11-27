@@ -692,6 +692,47 @@ AsanProtectedRegionName (
   return NULL;
 }
 
+//
+// The region check on the ACCESS path, not in the memory library.
+//
+// AsanMemoryLibRepStr already calls AsanProtectedRegionName from its CopyMem/SetMem
+// interceptors, and that is where every foreign-region finding so far has come from --
+// DevicePathDxe, SnpDxe, DxeCore, all DXE. No SMM module has ever raised one, and the
+// reason is linkage: the SMM sections resolve AsanLib but leave BaseMemoryLib on the
+// uninstrumented BaseMemoryLibRepStr, so an SMI handler's CopyMem is never checked.
+//
+// Mapping AsanMemoryLibRepStr into SMM to fix that is a CLOSED experiment, and closed on
+// measurement rather than on taste: EVAL-1 runs 42496944636 and 42633354713 differ in
+// nothing else and went 282995 iterations to 66. That library ships its own __asan_load1
+// and its own reporter, so adding it to a module that already links AsanLib displaces
+// the path that dedups and gates, and the dispatch then spends ~45s per iteration writing
+// reports at ~87us per character.
+//
+// So the check moves to the side that is already linked into SMM. AsanLib owns
+// __asan_load*/__asan_store* for every instrumented module in the image, SMM included,
+// and it owns the dedup and the two arming switches as well. Nothing is displaced and
+// nothing is linked that was not linked before.
+//
+VOID
+AsanNoteProtectedAccess (
+  IN UINTN  Addr,
+  IN UINTN  Size,
+  IN UINTN  IsWrite,
+  IN UINTN  Ip
+  )
+{
+  CONST CHAR8  *Region;
+
+  //
+  // Both arming switches, the count, and the dedup are all inside these two calls. The
+  // caller's guard is only there to keep the ip computation off the fast path.
+  //
+  Region = AsanProtectedRegionName ((UINT64)Addr, (UINT64)Size);
+  if (Region != NULL) {
+    AsanReportFirmwareClass ("foreign-region", Region, Addr, Size, IsWrite, Ip);
+  }
+}
+
 void AsanSignalSolution (VOID)
 {
 #if ASAN_FUZZER_BACKEND == ASAN_FUZZER_LIBAFL_QEMU
@@ -1392,6 +1433,15 @@ void __asan_load##size(UINTN addr)          \
     if ((mAsanInfo != NULL) && (mAsanInfo->AsanUntrustedCount != 0)) {                  \
       AsanNoteUntrustedRead (addr, size, (UINTN)__builtin_return_address (0));          \
     }                                         \
+    /* Memory this driver has no business touching -- flash, MMIO, the legacy    */ \
+    /* window, SMRAM from outside it. Guarded exactly like the line above and    */ \
+    /* for the same reason: the count is one load, the ip is not free, and with  */ \
+    /* no region registered this is a load and a branch. Short-circuit order     */ \
+    /* matters -- the NULL test first, then the count, so an unarmed boot pays    */ \
+    /* two loads total on a path that runs millions of times before BDS.         */ \
+    if ((mAsanInfo != NULL) && (mAsanInfo->AsanProtectedRegionCount != 0)) {            \
+      AsanNoteProtectedAccess (addr, size, 0, (UINTN)__builtin_return_address (0));     \
+    }                                         \
     UINTN sp = MEM_TO_SHADOW(addr);                                                 \
     if(mAsanShadowMemoryStart <= sp && sp <= mAsanShadowMemoryEnd) {                \
       UINTN s = size <= SHADOW_GRANULARITY ? *(UINT8 *)(sp)                         \
@@ -1440,6 +1490,12 @@ void __asan_store##size(UINTN addr)         \
 {                                                   \
   CHAR8 NumStr[19];                                 \
   if (asan_inited && !asan_is_deactivated){         \
+    /* Writes too, and not for symmetry: a handler that writes THROUGH a pointer  */ \
+    /* into flash or SMRAM is the damaging half of the callout class, and the      */ \
+    /* load-side check above would not see it.                                     */ \
+    if ((mAsanInfo != NULL) && (mAsanInfo->AsanProtectedRegionCount != 0)) {            \
+      AsanNoteProtectedAccess (addr, size, 1, (UINTN)__builtin_return_address (0));     \
+    }                                         \
     UINTN sp = MEM_TO_SHADOW(addr);                                                 \
     if(mAsanShadowMemoryStart <= sp && sp <= mAsanShadowMemoryEnd) {                \
       UINTN s = size <= SHADOW_GRANULARITY ? *(UINT8 *)(sp)                         \
@@ -2352,8 +2408,15 @@ void __asan_register_globals(__asan_global *globals, UINTN size) {
 
 // Unregister an array of globals.
 // We must do this when a shared objects gets dlclosed.
+//
+// Deliberately a no-op, and now silently so. Upstream ASan unregisters globals on
+// dlclose; nothing in a UEFI image is ever unloaded in a way that invalidates a
+// registered global, so there is nothing to undo. It used to announce itself on the
+// serial port, which made an empty function look like an unfinished one.
+//
 void __asan_unregister_globals(__asan_global *globals, UINTN n) {
-  SerialOutput ("__asan_unregister_globals is called\n");
+  (void)globals;
+  (void)n;
 }
 
 void __asan_register_elf_globals(UINTN *flag, void *start, void *stop) {
@@ -2412,13 +2475,23 @@ void * __asan_memset (void *dest, char ch, unsigned int count)
   return Intrinsic_memset (dest, ch, count);
 }
 
+//
+// No SerialOutput in any of the four below, and that is the whole point of them.
+//
+// The compiler calls these on scope entry and exit of every instrumented function that
+// has a variable-length array or, with use-after-scope enabled, any lexical block at all.
+// A print here is therefore not a debug aid, it is a serial write on a path that executes
+// hundreds of thousands of times before BDS -- at 115200 baud, per character, with the
+// port polled. The recorded verdict that use-after-scope "#GPs the boot" was reached with
+// these prints in place, so what that measured was the print volume and not the poisoning.
+// Whether the poisoning itself is sound is the open question; this is what makes it
+// askable.
+//
 void __asan_alloca_poison(UINTN addr, UINTN size) {
-  SerialOutput ("__asan_alloca_poison is called ");
   PoisonPool(addr, size, kAsanStackMidRedzoneMagic);
 }
 
 void __asan_allocas_unpoison(UINTN top, UINTN bottom) {
-  SerialOutput ("__asan_allocas_unpoison is called ");
   UnpoisonPool(top, (bottom - top));
 }
 
@@ -2427,12 +2500,10 @@ void __asan_handle_no_return() {
 }
 
 void __asan_poison_stack_memory(UINTN addr, UINTN size) {
-  SerialOutput ("__asan_poison_stack_memory is called ");
   PoisonPool(addr, size, kAsanStackMidRedzoneMagic);
 }
 
 void __asan_unpoison_stack_memory(UINTN addr, UINTN size) {
-  SerialOutput ("__asan_unpoison_stack_memory is called ");
   UnpoisonPool(addr, size);
 }
 

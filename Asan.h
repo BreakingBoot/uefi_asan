@@ -166,6 +166,25 @@ AsanProtectedRegionName (
   );
 
 //
+// The same question asked from the instrumented access path rather than from a CopyMem
+// interceptor, and reported if the answer is yes.
+//
+// This is what gives an SMM module the check at all. AsanMemoryLibRepStr calls
+// AsanProtectedRegionName from its own CopyMem/SetMem, but the SMM sections leave
+// BaseMemoryLib uninstrumented and mapping the Asan instance in is a closed experiment
+// (282995 iterations to 66 -- it ships a rival __asan_load1 and displaces AsanLib's
+// gated path). AsanLib is linked into every instrumented module including the SMM ones,
+// so the check belongs on its side of the line.
+//
+VOID
+AsanNoteProtectedAccess (
+  IN UINTN  Addr,
+  IN UINTN  Size,
+  IN UINTN  IsWrite,
+  IN UINTN  Ip
+  );
+
+//
 // Report a firmware-specific bug class -- one the compiler's own instrumentation cannot
 // see, such as a double fetch or a use of a boot service after ExitBootServices. Goes
 // through the same guards, counters and banner as a shadow finding, so a class that is
