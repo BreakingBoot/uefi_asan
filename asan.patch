@@ -1058,54 +1058,56 @@ diff -Naur edk2/MdeModulePkg/Core/Dxe/Mem/Page.c instrumented-edk2/MdeModulePkg/
    CoreFreeMemoryMapStack ();
    CoreReleaseMemoryLock ();
  
-@@ -924,6 +965,46 @@
-       CoreAddRange (MemType, Start, RangeEnd, Attribute);
+@@ -914,6 +955,48 @@
      }
  
+     //
++    // Clear the shadow for a range whose TYPE is changing, in either direction, and
++    // before anything writes into it.
 +    //
-+    // Clear the shadow for pages that have just come OUT of EfiConventionalMemory. That
-+    // is the allocation transition, and it is the only conversion that needs it: the
-+    // range still carries the free magic PoisonPages wrote when it was last released, so
-+    // without this the first access to the new allocation reports a use-after-free.
++    // Allocation, out of EfiConventionalMemory, needs it because the range still carries
++    // the free magic PoisonPages wrote when it was last released; without this the first
++    // access to the new allocation is reported as a use-after-free.
 +    //
-+    // ChangingType guarantees exactly one side of the conversion is EfiConventionalMemory
-+    // -- the compatibility check above returns EFI_NOT_FOUND otherwise -- so under
-+    // ChangingType, MemType != EfiConventionalMemory means the range was free and is now
-+    // allocated.
++    // Freeing, into EfiConventionalMemory, needs it because of the DEBUG_CLEAR_MEMORY
++    // below, which SetMems the whole range -- PcdDebugPropertyMask is 0x2F on a DEBUG
++    // build and bit 3 enables it. The pages being freed are often an unloaded driver's
++    // image, and that driver's globals are still registered in the shadow:
++    // __asan_register_globals wrote F9 redzones at its entry and nothing clears them when
++    // the image goes away. Measured on run 46154940365, which had this gated to the
++    // allocation direction only: the CONTROL row failed with six reports, each a
++    // 0x2B000-0x90000 SetMem from DxeCore starting at one unloaded driver's image base and
++    // ending at another's -- the first 0x34000 at AmdSevDxe's base, reporting 0xAB00 into
++    // TdxDxe. The write is not new; only the shadow surviving to meet it is.
++    // CoreInternalFreePages re-poisons the range with kAsanHeapFreeMagic as soon as the
++    // conversion returns, so clearing it here loses no detection.
 +    //
-+    // The two cases this deliberately leaves alone:
++    // What stays excluded is the attribute-only conversion, where ChangingType is FALSE.
++    // Those come from CoreUpdateMemoryAttributes and run over memory that is live and
++    // loaded, and they are what broke detection while this call lived in CoreAddRange --
++    // which sees only a type, and for an attribute change sees the type of whatever is
++    // already there, so it could not tell its three callers apart. GLOBAL redzones were
++    // the casualty: __asan_register_globals writes them exactly once at module init and
++    // nothing rewrites them, while heap and stack redzones are re-poisoned continuously by
++    // the allocator and by compiler-emitted frame code. Measured, with the watch address
++    // shared through ASAN_INFO so every image could see it: SanBenchDxe's mGlobalRecord
++    // redzone read F9,F9,F9,F9 at registration and 00,00,00,00 at the access, and exactly
++    // one writer touched it -- the old CoreAddRange line, over a 0x12B000 extent around a
++    // 32-byte global.
 +    //
-+    //  - allocated -> EfiConventionalMemory. CoreInternalFreePages and CoreFreePoolPages
-+    //    both re-poison the whole range with kAsanHeapFreeMagic right after the
-+    //    conversion, so unpoisoning here only to have it overwritten was dead work.
++    // Gating that old line on Type == EfiConventionalMemory was tried and boots nothing.
++    // That is this condition with its allocation half removed: every freshly allocated
++    // page keeps its free magic and the first write to it is reported as a use-after-free.
 +    //
-+    //  - attribute-only changes, where ChangingType is FALSE. These come from
-+    //    CoreUpdateMemoryAttributes and run over memory that is live and loaded.
-+    //
-+    // The second one is what broke detection, back when the unpoison lived in
-+    // CoreAddRange and ran for every insertion. GLOBAL redzones were the casualty:
-+    // __asan_register_globals writes them exactly once at module init and nothing ever
-+    // rewrites them, while heap and stack redzones are continuously re-poisoned by the
-+    // allocator and by compiler-emitted frame code and so survive being blanked.
-+    // Measured, with the watch address shared through ASAN_INFO so every image could see
-+    // it: SanBenchDxe's mGlobalRecord redzone read F9,F9,F9,F9 at registration and
-+    // 00,00,00,00 at the access, and exactly one writer touched it -- the old
-+    // CoreAddRange line, reached with a 0x12B000 extent around a 32-byte global.
-+    //
-+    // Gating that old line on Type == EfiConventionalMemory was tried and boots nothing,
-+    // which is this condition inverted: it withholds the unpoison from the allocation
-+    // path, so every freshly allocated page keeps its free magic and the first write to
-+    // it is reported as a use-after-free. The condition had to move to the caller that
-+    // knows what kind of conversion this is, which is here.
-+    //
-+    if (ChangingType && (MemType != EfiConventionalMemory)) {
++    if (ChangingType) {
 +      UnpoisonPages (Start, EFI_SIZE_TO_PAGES (RangeEnd - Start + 1));
 +    }
 +
-     if (ChangingType && (MemType == EfiConventionalMemory)) {
-       //
-       // Avoid calling DEBUG_CLEAR_MEMORY() for an address of 0 because this
-@@ -1590,6 +1671,18 @@
++    //
+     // Add our new range in. Don't do this for freed pages if freed-memory
+     // guard is enabled.
+     //
+@@ -1590,6 +1673,18 @@
      Status = CoreConvertPages (Memory, NumberOfPages, EfiConventionalMemory);
    }
  
@@ -1124,7 +1126,7 @@ diff -Naur edk2/MdeModulePkg/Core/Dxe/Mem/Page.c instrumented-edk2/MdeModulePkg/
  Done:
    CoreReleaseMemoryLock ();
    return Status;
-@@ -2117,6 +2210,14 @@
+@@ -2117,6 +2212,14 @@
    )
  {
    CoreConvertPages (Memory, NumberOfPages, EfiConventionalMemory);
